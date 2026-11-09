@@ -1,5 +1,2 @@
-node_modules/
-dist/
-pkg/
-*.tgz
-*.tar.gz
+package.json
+/LICENSE.md

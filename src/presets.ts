@@ -9,6 +9,7 @@ import {
 } from '@companion-module/base'
 import type ModuleInstance from './main.js'
 import type { ModuleSchema } from './main.js'
+import type { ActionsSchema } from './actions.js'
 import { formatTime } from './types.js'
 
 const BLACK = 0x000000
@@ -18,8 +19,10 @@ const RED = 0xff0000
 const MODE_INACTIVE = 0x331900
 const MODE_ACTIVE = 0x994c00
 
-const action = (actionId: keyof ModuleSchema['actions'], options: Record<string, unknown>) =>
-	({ actionId, options }) as CompanionPresetAction<ModuleSchema['actions']>
+const action = <K extends keyof ActionsSchema>(actionId: K, options: ActionsSchema[K]['options']) => ({
+	actionId,
+	options,
+})
 
 function textElements(
 	text: string | { isExpression: true; value: string },
@@ -186,10 +189,10 @@ export function updatePresets(self: ModuleInstance): void {
 			],
 		),
 		add_minute: textButton('Add one minute', '+1\nMIN', 28, WHITE, BLACK, [
-			action('adjust_time', { amount: 1, unit: 60000 }),
+			action('adjust_time', { amount: 1, unit: 'minutes' }),
 		]),
 		subtract_minute: textButton('Subtract one minute', '-1\nMIN', 28, WHITE, BLACK, [
-			action('adjust_time', { amount: -1, unit: 60000 }),
+			action('adjust_time', { amount: -1, unit: 'minutes' }),
 		]),
 		show_message: textButton('Show message', 'SHOW\nMESSAGE', 22, BLACK, GREEN, [
 			action('message_visibility', { operation: 'show' }),

@@ -1,15 +1,15 @@
 import type ModuleInstance from './main.js'
 
 export type ActionsSchema = {
-	timer_transport: { options: { operation: string } }
-	set_mode: { options: { mode: string } }
+	timer_transport: { options: { operation: 'start' | 'stop' | 'toggle' | 'reset' } }
+	set_mode: { options: { mode: 'countdown' | 'stopwatch' } }
 	set_time: { options: { hours: number; minutes: number; seconds: number; start: boolean } }
-	adjust_time: { options: { amount: number; unit: number } }
+	adjust_time: { options: { amount: number; unit: 'seconds' | 'minutes' } }
 	set_overtime: { options: { enabled: boolean } }
 	set_timer_appearance: {
 		options: {
-			warning_seconds: string
-			critical_seconds: string
+			warning_seconds: number
+			critical_seconds: number
 			enough_color: string
 			warning_color: string
 			critical_color: string
@@ -18,12 +18,14 @@ export type ActionsSchema = {
 	}
 	load_preset: { options: { preset_id: string } }
 	set_message: { options: { text: string; color: string; visible: boolean } }
-	message_visibility: { options: { operation: string } }
+	message_visibility: { options: { operation: 'show' | 'hide' | 'toggle' } }
 	set_video: {
-		options: { label: string; remaining_seconds: string; duration_seconds: string; color: string; visible: boolean }
+		options: { label: string; remaining_seconds: number; duration_seconds: number; color: string; visible: boolean }
 	}
-	video_visibility: { options: { operation: string } }
-	set_display: { options: { brightness: number; clock_visible: boolean; clock_color: string; time_format: string } }
+	video_visibility: { options: { operation: 'show' | 'hide' | 'toggle' } }
+	set_display: {
+		options: { brightness: number; clock_visible: boolean; clock_color: string; time_format: 'HH:MM:SS' | 'MM:SS' }
+	}
 }
 
 const transportChoices = [
@@ -45,13 +47,6 @@ function resolveText(value: string): string {
 	return String(value ?? '')
 }
 
-function resolveSeconds(value: string, label: string): number {
-	const resolved = resolveText(value)
-	const seconds = Number(resolved)
-	if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`${label} must resolve to a non-negative number`)
-	return seconds
-}
-
 function resolveColor(value: string, label: string): string {
 	const color = resolveText(value)
 	if (!/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error(`${label} must resolve to a six-digit hex color`)
@@ -65,9 +60,17 @@ export function updateActions(self: ModuleInstance): void {
 		timer_transport: {
 			name: 'Timer: Transport',
 			options: [
-				{ type: 'dropdown', id: 'operation', label: 'Operation', default: 'toggle', choices: transportChoices },
+				{
+					type: 'dropdown',
+					id: 'operation',
+					label: 'Operation',
+					default: 'toggle',
+					choices: transportChoices,
+					disableAutoExpression: true,
+				},
 			],
-			callback: async (event) => self.send('/timer/action', 'POST', { action: event.options.operation }),
+			callback: async (event, context) =>
+				self.send('/timer/action', 'POST', { action: event.options.operation }, true, context.signal),
 		},
 		set_mode: {
 			name: 'Timer: Set mode',
@@ -81,25 +84,27 @@ export function updateActions(self: ModuleInstance): void {
 						{ id: 'countdown', label: 'Countdown' },
 						{ id: 'stopwatch', label: 'Stopwatch' },
 					],
+					disableAutoExpression: true,
 				},
 			],
-			callback: async (event) => self.send('/timer', 'PUT', { mode: event.options.mode }),
+			callback: async (event, context) =>
+				self.send('/timer', 'PUT', { mode: event.options.mode }, true, context.signal),
 		},
 		set_time: {
 			name: 'Timer: Set time',
 			options: [
 				{ type: 'number', id: 'hours', label: 'Hours', default: 0, min: 0, max: 99 },
-				{ type: 'number', id: 'minutes', label: 'Minutes', default: 10, min: 0, max: 59 },
-				{ type: 'number', id: 'seconds', label: 'Seconds', default: 0, min: 0, max: 59 },
+				{ type: 'number', id: 'minutes', label: 'Minutes', default: 10, min: 0, max: 5999, asInteger: true },
+				{ type: 'number', id: 'seconds', label: 'Seconds', default: 0, min: 0, max: 5999, asInteger: true },
 				{ type: 'checkbox', id: 'start', label: 'Start immediately', default: false },
 			],
-			callback: async (event) => {
+			callback: async (event, context) => {
 				const durationMs =
 					(Number(event.options.hours) * 3600 + Number(event.options.minutes) * 60 + Number(event.options.seconds)) *
 					1000
-				await self.send('/timer', 'PUT', { durationMs }, false)
-				if (event.options.start) await self.send('/timer/action', 'POST', { action: 'start' })
-				else await self.poll()
+				await self.send('/timer', 'PUT', { durationMs }, false, context.signal)
+				if (event.options.start) await self.send('/timer/action', 'POST', { action: 'start' }, true, context.signal)
+				else await self.poll(context.signal)
 			},
 		},
 		adjust_time: {
@@ -110,58 +115,70 @@ export function updateActions(self: ModuleInstance): void {
 					type: 'dropdown',
 					id: 'unit',
 					label: 'Unit',
-					default: 60000,
+					default: 'minutes',
 					choices: [
-						{ id: 1000, label: 'Seconds' },
-						{ id: 60000, label: 'Minutes' },
+						{ id: 'seconds', label: 'Seconds' },
+						{ id: 'minutes', label: 'Minutes' },
 					],
+					expressionDescription: 'Must resolve to "seconds" or "minutes"',
 				},
 			],
-			callback: async (event) =>
-				self.send('/timer', 'PUT', { jogMs: Number(event.options.amount) * Number(event.options.unit) }),
+			callback: async (event, context) => {
+				const multiplier = event.options.unit === 'seconds' ? 1000 : 60000
+				await self.send('/timer', 'PUT', { jogMs: Number(event.options.amount) * multiplier }, true, context.signal)
+			},
 		},
 		set_overtime: {
 			name: 'Timer: Set negative overtime',
 			options: [{ type: 'checkbox', id: 'enabled', label: 'Continue below zero', default: true }],
-			callback: async (event) => self.send('/timer', 'PUT', { continueNegative: event.options.enabled }),
+			callback: async (event, context) =>
+				self.send('/timer', 'PUT', { continueNegative: event.options.enabled }, true, context.signal),
 		},
 		set_timer_appearance: {
 			name: 'Timer: Set thresholds and colors',
 			options: [
 				{
-					type: 'textinput',
+					type: 'number',
 					id: 'warning_seconds',
 					label: 'Warning threshold in seconds (variables allowed)',
-					default: '120',
-					useVariables: true,
+					default: 120,
+					min: 0,
+					max: 86400,
 				},
 				{
-					type: 'textinput',
+					type: 'number',
 					id: 'critical_seconds',
 					label: 'Critical threshold in seconds (variables allowed)',
-					default: '60',
-					useVariables: true,
+					default: 60,
+					min: 0,
+					max: 86400,
 				},
 				colorField('enough_color', 'Enough-time color', '#00ff00'),
 				colorField('warning_color', 'Warning color', '#ffd000'),
 				colorField('critical_color', 'Critical color', '#ff0000'),
 				{ type: 'checkbox', id: 'blink_at_end', label: 'Blink at zero / in overtime', default: true },
 			],
-			callback: async (event) => {
-				const warning = resolveSeconds(event.options.warning_seconds, 'Warning threshold')
-				const critical = resolveSeconds(event.options.critical_seconds, 'Critical threshold')
+			callback: async (event, context) => {
+				const warning = Number(event.options.warning_seconds)
+				const critical = Number(event.options.critical_seconds)
 				if (critical > warning) throw new Error('Critical threshold must not exceed warning threshold')
-				await self.send('/config', 'PUT', {
-					timer: {
-						thresholdsMs: { warning: warning * 1000, critical: critical * 1000 },
-						colors: {
-							normal: resolveColor(event.options.enough_color, 'Enough-time color'),
-							warning: resolveColor(event.options.warning_color, 'Warning color'),
-							critical: resolveColor(event.options.critical_color, 'Critical color'),
+				await self.send(
+					'/config',
+					'PUT',
+					{
+						timer: {
+							thresholdsMs: { warning: warning * 1000, critical: critical * 1000 },
+							colors: {
+								normal: resolveColor(event.options.enough_color, 'Enough-time color'),
+								warning: resolveColor(event.options.warning_color, 'Warning color'),
+								critical: resolveColor(event.options.critical_color, 'Critical color'),
+							},
+							blinkAtEnd: event.options.blink_at_end,
 						},
-						blinkAtEnd: event.options.blink_at_end,
 					},
-				})
+					true,
+					context.signal,
+				)
 			},
 		},
 		load_preset: {
@@ -173,11 +190,19 @@ export function updateActions(self: ModuleInstance): void {
 					label: 'Preset',
 					default: presetChoices[0]?.id || '',
 					choices: presetChoices,
+					allowCustom: true,
+					expressionDescription: 'Must resolve to an STGTIME preset id',
 				},
 			],
-			callback: async (event) => {
+			callback: async (event, context) => {
 				if (!event.options.preset_id) throw new Error('No STGTIME preset is available')
-				await self.send(`/presets/${encodeURIComponent(event.options.preset_id)}`, 'POST')
+				await self.send(
+					`/presets/${encodeURIComponent(event.options.preset_id)}`,
+					'POST',
+					undefined,
+					true,
+					context.signal,
+				)
 			},
 		},
 		set_message: {
@@ -193,12 +218,20 @@ export function updateActions(self: ModuleInstance): void {
 				colorField('color', 'Color (hex)', '#ffffff'),
 				{ type: 'checkbox', id: 'visible', label: 'Show message', default: true },
 			],
-			callback: async (event) => {
-				await self.send('/message', 'PUT', {
-					text: resolveText(event.options.text),
-					color: resolveColor(event.options.color, 'Message color'),
-					visible: event.options.visible,
-				})
+			callback: async (event, context) => {
+				const text = resolveText(event.options.text)
+				if ([...text].length > 64) throw new Error('Message must not exceed 64 characters')
+				await self.send(
+					'/message',
+					'PUT',
+					{
+						text,
+						color: resolveColor(event.options.color, 'Message color'),
+						visible: event.options.visible,
+					},
+					true,
+					context.signal,
+				)
 			},
 		},
 		message_visibility: {
@@ -214,12 +247,13 @@ export function updateActions(self: ModuleInstance): void {
 						{ id: 'hide', label: 'Hide' },
 						{ id: 'toggle', label: 'Toggle' },
 					],
+					disableAutoExpression: true,
 				},
 			],
-			callback: async (event) => {
+			callback: async (event, context) => {
 				const visible =
 					event.options.operation === 'toggle' ? !self.deviceState?.message.visible : event.options.operation === 'show'
-				await self.send('/message', 'PUT', { visible })
+				await self.send('/message', 'PUT', { visible }, true, context.signal)
 			},
 		},
 		set_video: {
@@ -233,30 +267,40 @@ export function updateActions(self: ModuleInstance): void {
 					useVariables: true,
 				},
 				{
-					type: 'textinput',
+					type: 'number',
 					id: 'remaining_seconds',
 					label: 'Remaining seconds (variables allowed)',
-					default: '0',
-					useVariables: true,
+					default: 0,
+					min: 0,
+					max: 86400,
 				},
 				{
-					type: 'textinput',
+					type: 'number',
 					id: 'duration_seconds',
 					label: 'Duration seconds (variables allowed)',
-					default: '0',
-					useVariables: true,
+					default: 0,
+					min: 0,
+					max: 86400,
 				},
 				colorField('color', 'Video color', '#00ff48'),
 				{ type: 'checkbox', id: 'visible', label: 'Show video state', default: true },
 			],
-			callback: async (event) => {
-				await self.send('/video', 'PUT', {
-					label: resolveText(event.options.label),
-					remainingMs: resolveSeconds(event.options.remaining_seconds, 'Remaining time') * 1000,
-					durationMs: resolveSeconds(event.options.duration_seconds, 'Duration') * 1000,
-					color: resolveColor(event.options.color, 'Video color'),
-					visible: event.options.visible,
-				})
+			callback: async (event, context) => {
+				const label = resolveText(event.options.label)
+				if ([...label].length > 8) throw new Error('Video label must not exceed 8 characters')
+				await self.send(
+					'/video',
+					'PUT',
+					{
+						label,
+						remainingMs: Number(event.options.remaining_seconds) * 1000,
+						durationMs: Number(event.options.duration_seconds) * 1000,
+						color: resolveColor(event.options.color, 'Video color'),
+						visible: event.options.visible,
+					},
+					true,
+					context.signal,
+				)
 			},
 		},
 		video_visibility: {
@@ -272,12 +316,13 @@ export function updateActions(self: ModuleInstance): void {
 						{ id: 'hide', label: 'Hide' },
 						{ id: 'toggle', label: 'Toggle' },
 					],
+					disableAutoExpression: true,
 				},
 			],
-			callback: async (event) => {
+			callback: async (event, context) => {
 				const visible =
 					event.options.operation === 'toggle' ? !self.deviceState?.video.visible : event.options.operation === 'show'
-				await self.send('/video', 'PUT', { ...self.deviceState?.video, visible })
+				await self.send('/video', 'PUT', { ...self.deviceState?.video, visible }, true, context.signal)
 			},
 		},
 		set_display: {
@@ -295,17 +340,24 @@ export function updateActions(self: ModuleInstance): void {
 						{ id: 'HH:MM:SS', label: 'HH:MM:SS' },
 						{ id: 'MM:SS', label: 'MM:SS' },
 					],
+					disableAutoExpression: true,
 				},
 			],
-			callback: async (event) =>
-				self.send('/config', 'PUT', {
-					display: {
-						brightness: Number(event.options.brightness),
-						clockVisible: event.options.clock_visible,
-						clockColor: resolveColor(event.options.clock_color, 'Clock color'),
-						format: event.options.time_format,
+			callback: async (event, context) =>
+				self.send(
+					'/config',
+					'PUT',
+					{
+						display: {
+							brightness: Number(event.options.brightness),
+							clockVisible: event.options.clock_visible,
+							clockColor: resolveColor(event.options.clock_color, 'Clock color'),
+							format: event.options.time_format,
+						},
 					},
-				}),
+					true,
+					context.signal,
+				),
 		},
 	})
 }

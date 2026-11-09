@@ -1,6 +1,9 @@
 node_modules/
-dist/
-pkg/
-.yarn/install-state.gz
-*.tgz
+package-lock.json
+/pkg
+/*.tgz
+/dist
+DEBUG-*
+/.yarn
+/.vscode
 *.tar.gz

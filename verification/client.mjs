@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
+// eslint-disable-next-line n/no-unpublished-import
 import { StgtimeApiError, StgtimeClient } from '../dist/client.js'
+// eslint-disable-next-line n/no-unpublished-import
+import { updateActions } from '../dist/actions.js'
+// eslint-disable-next-line n/no-unpublished-import
+import { normalizeConfig } from '../dist/config.js'
+// eslint-disable-next-line n/no-unpublished-import
 import { updateFeedbacks } from '../dist/feedbacks.js'
+// eslint-disable-next-line n/no-unpublished-import
 import { updatePresets } from '../dist/presets.js'
 
 test('client authenticates and sends JSON to the STGTIME API', async () => {
@@ -64,17 +71,97 @@ test('client downloads the authenticated display PNG as base64', async () => {
 	}
 })
 
+test('client cancels a pending request when Companion aborts an action', async () => {
+	const server = createServer((_request, response) => {
+		setTimeout(() => {
+			response.writeHead(200, { 'content-type': 'application/json' })
+			response.end('{}')
+		}, 250)
+	})
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+	try {
+		const client = new StgtimeClient({ host: '127.0.0.1', port: server.address().port, apiToken: '' })
+		const controller = new AbortController()
+		const request = client.request('/state', 'GET', undefined, controller.signal)
+		controller.abort()
+		await assert.rejects(request, (error) => error.name === 'AbortError')
+	} finally {
+		await new Promise((resolve) => server.close(resolve))
+	}
+})
+
+test('empty host remains empty so Companion can report a bad configuration', () => {
+	assert.equal(normalizeConfig({ host: '', port: 80, pollInterval: 500 }).host, '')
+})
+
 test('live display feedback exposes a PNG data URI for Companion image elements', async () => {
 	let feedbacks
+	const subscriptions = []
+	const unsubscriptions = []
 	updateFeedbacks({
-		displayPng64: 'iVBORw0KGgo=',
+		displayImageValue: async (id) => {
+			subscriptions.push(id)
+			return 'data:image/png;base64,iVBORw0KGgo='
+		},
+		unsubscribeDisplayImage: (id) => unsubscriptions.push(id),
 		setFeedbackDefinitions: (definitions) => {
 			feedbacks = definitions
 		},
 	})
 
 	assert.equal(feedbacks.display_image.type, 'value')
-	assert.equal(await feedbacks.display_image.callback(), 'data:image/png;base64,iVBORw0KGgo=')
+	const feedback = { id: 'display-feedback-1' }
+	const context = { signal: new AbortController().signal }
+	assert.equal(await feedbacks.display_image.callback(feedback, context), 'data:image/png;base64,iVBORw0KGgo=')
+	feedbacks.display_image.unsubscribe(feedback)
+	assert.deepEqual(subscriptions, ['display-feedback-1'])
+	assert.deepEqual(unsubscriptions, ['display-feedback-1'])
+})
+
+test('reviewed action fields use expression-safe values and number inputs', async () => {
+	let actions
+	const sent = []
+	updateActions({
+		deviceConfig: { presets: [{ id: 'five', name: '5 minutes' }] },
+		setActionDefinitions: (definitions) => {
+			actions = definitions
+		},
+		send: async (...args) => sent.push(args),
+	})
+
+	const unit = actions.adjust_time.options.find((option) => option.id === 'unit')
+	assert.deepEqual(unit.choices, [
+		{ id: 'seconds', label: 'Seconds' },
+		{ id: 'minutes', label: 'Minutes' },
+	])
+	assert.equal(actions.load_preset.options[0].allowCustom, true)
+	assert.equal(actions.set_timer_appearance.options[0].type, 'number')
+	assert.equal(actions.set_timer_appearance.options[1].type, 'number')
+	assert.equal(actions.set_video.options.find((option) => option.id === 'remaining_seconds').type, 'number')
+	assert.equal(actions.set_video.options.find((option) => option.id === 'duration_seconds').type, 'number')
+	assert.equal(actions.timer_transport.options[0].disableAutoExpression, true)
+
+	await actions.adjust_time.callback(
+		{ options: { amount: 2, unit: 'minutes' } },
+		{ signal: new AbortController().signal },
+	)
+	assert.equal(sent[0][2].jogMs, 120000)
+	await assert.rejects(
+		actions.set_message.callback(
+			{ options: { text: 'x'.repeat(65), color: '#ffffff', visible: true } },
+			{ signal: new AbortController().signal },
+		),
+		/64 characters/,
+	)
+	await assert.rejects(
+		actions.set_video.callback(
+			{
+				options: { label: 'TOO-LONG!', remaining_seconds: 0, duration_seconds: 0, color: '#00ff48', visible: true },
+			},
+			{ signal: new AbortController().signal },
+		),
+		/8 characters/,
+	)
 })
 
 test('Companion 5 presets use only the requested layered graphics', () => {
@@ -146,6 +233,8 @@ test('Companion 5 presets use only the requested layered graphics', () => {
 	assert.equal(presets.toggle.feedbacks[0].feedbackId, 'timer_running')
 	assert.equal(presets.add_minute.elements[1].fontsize, 28)
 	assert.equal(presets.subtract_minute.elements[1].fontsize, 28)
+	assert.equal(presets.add_minute.steps[0].down[0].options.unit, 'minutes')
+	assert.equal(presets.subtract_minute.steps[0].down[0].options.unit, 'minutes')
 	assert.equal(presets.device_preset_five.elements[1].fontsize, 20)
 	assert.equal(presets.device_preset_five.elements[1].text, '5 minutes\n00:05:00')
 })

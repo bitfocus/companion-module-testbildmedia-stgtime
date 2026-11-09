@@ -20,7 +20,8 @@ export function updateFeedbacks(self: ModuleInstance): void {
 			name: 'Live display image',
 			type: 'value',
 			options: [],
-			callback: () => (self.displayPng64 ? `data:image/png;base64,${self.displayPng64}` : ''),
+			callback: async (feedback, context) => self.displayImageValue(feedback.id, context.signal),
+			unsubscribe: (feedback) => self.unsubscribeDisplayImage(feedback.id),
 		},
 		connected: {
 			name: 'Device is connected',

@@ -24,7 +24,7 @@ export function getConfigFields(): SomeCompanionConfigField[] {
 
 export function normalizeConfig(config: ModuleConfig): ModuleConfig {
 	return {
-		host: String(config.host || 'stgtime.local')
+		host: String(config.host || '')
 			.trim()
 			.replace(/^https?:\/\//i, '')
 			.replace(/\/+$/, ''),

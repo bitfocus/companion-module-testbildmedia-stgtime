@@ -29,17 +29,18 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 	private pollTimer: ReturnType<typeof setInterval> | undefined
 	private configPollsRemaining = 0
 	private polling = false
+	private lastPresetKey = ''
+	private lastErrorMessage = ''
+	private readonly displayFeedbackIds = new Set<string>()
 
 	async init(config: ModuleConfig, _isFirstInit: boolean, secrets: ModuleSecrets): Promise<void> {
 		this.config = normalizeConfig(config)
 		this.secrets = { apiToken: String(secrets?.apiToken || '').trim() }
-		this.updateStatus(InstanceStatus.Connecting)
 		updateVariableDefinitions(this)
 		updateActions(this)
 		updateFeedbacks(this)
 		updatePresets(this)
-		this.startPolling()
-		await this.poll()
+		await this.applyConfig()
 	}
 
 	async destroy(): Promise<void> {
@@ -51,9 +52,8 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.secrets = { apiToken: String(secrets?.apiToken || '').trim() }
 		this.deviceConfig = null
 		this.configPollsRemaining = 0
-		this.stopPolling()
-		this.startPolling()
-		await this.poll()
+		this.lastPresetKey = ''
+		await this.applyConfig()
 	}
 
 	getConfigFields(): SomeCompanionConfigField[] {
@@ -64,30 +64,61 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 		this.pollTimer = setInterval(() => void this.poll(), this.config.pollInterval)
 	}
 
+	private async applyConfig(): Promise<void> {
+		this.stopPolling()
+		if (!this.config.host) {
+			this.connected = false
+			this.setVariableValues({ connected: false })
+			this.updateStatus(InstanceStatus.BadConfig, 'Host is required')
+			this.checkFeedbacks('connected')
+			return
+		}
+		this.updateStatus(InstanceStatus.Connecting)
+		this.startPolling()
+		await this.poll()
+	}
+
 	private stopPolling(): void {
 		if (this.pollTimer) clearInterval(this.pollTimer)
 		this.pollTimer = undefined
 	}
 
-	private async request<T>(path: string, method = 'GET', payload?: unknown): Promise<T> {
+	private async request<T>(path: string, method = 'GET', payload?: unknown, signal?: AbortSignal): Promise<T> {
 		return new StgtimeClient({
 			host: this.config.host,
 			port: this.config.port,
 			apiToken: this.secrets.apiToken,
-		}).request<T>(path, method, payload)
+		}).request<T>(path, method, payload, signal)
 	}
 
-	async send(path: string, method: 'POST' | 'PUT', payload?: unknown, refresh = true): Promise<void> {
+	async send(
+		path: string,
+		method: 'POST' | 'PUT',
+		payload?: unknown,
+		refresh = true,
+		signal?: AbortSignal,
+	): Promise<void> {
 		try {
-			await this.request(path, method, payload)
-			if (refresh) await this.poll()
+			await this.request(path, method, payload, signal)
+			if (refresh) await this.poll(signal)
 		} catch (error) {
-			this.handleError(error)
+			if (signal?.aborted) throw error
+			if (
+				error instanceof StgtimeApiError &&
+				error.status >= 400 &&
+				error.status < 500 &&
+				error.status !== 401 &&
+				error.status !== 403
+			) {
+				this.log('warn', `Action rejected: ${error.message}`)
+			} else {
+				this.handleError(error)
+			}
 			throw error
 		}
 	}
 
-	async poll(): Promise<void> {
+	async poll(signal?: AbortSignal): Promise<void> {
 		if (this.polling || !this.config.host) return
 		this.polling = true
 		try {
@@ -97,39 +128,89 @@ export default class ModuleInstance extends InstanceBase<ModuleSchema> {
 				apiToken: this.secrets.apiToken,
 			})
 			const [state, displayPng64] = await Promise.all([
-				client.request<StgtimeState>('/state'),
-				client.requestPngBase64('/display.png').catch(() => ''),
+				client.request<StgtimeState>('/state', 'GET', undefined, signal),
+				this.displayFeedbackIds.size
+					? client.requestPngBase64('/display.png', signal).catch(() => '')
+					: Promise.resolve(''),
 			])
 			this.deviceState = state
+			const displayChanged = Boolean(displayPng64 && displayPng64 !== this.displayPng64)
 			if (displayPng64) this.displayPng64 = displayPng64
 			if (!this.deviceConfig || this.configPollsRemaining <= 0) {
-				this.deviceConfig = await this.request<StgtimeConfig>('/config')
+				this.deviceConfig = await client.request<StgtimeConfig>('/config', 'GET', undefined, signal)
 				this.configPollsRemaining = Math.max(1, Math.round(30000 / this.config.pollInterval))
-				updateActions(this)
-				updatePresets(this)
+				const presetKey = JSON.stringify(
+					this.deviceConfig.presets.map((preset) => [preset.id, preset.name, preset.durationMs]),
+				)
+				if (presetKey !== this.lastPresetKey) {
+					this.lastPresetKey = presetKey
+					updateActions(this)
+					updatePresets(this)
+				}
 			} else {
 				this.configPollsRemaining -= 1
 			}
 			this.connected = true
+			this.lastErrorMessage = ''
 			this.updateStatus(InstanceStatus.Ok)
 			this.updateVariables()
-			this.checkAllFeedbacks()
+			this.checkFeedbacks(
+				'connected',
+				'timer_running',
+				'timer_mode',
+				'timer_state',
+				'message_visible',
+				'video_visible',
+				'display_available',
+			)
+			if (displayChanged) this.checkFeedbacks('display_image')
 		} catch (error) {
+			if (signal?.aborted) throw error
 			this.handleError(error)
 		} finally {
 			this.polling = false
 		}
 	}
 
+	async displayImageValue(feedbackId: string, signal?: AbortSignal): Promise<string> {
+		this.displayFeedbackIds.add(feedbackId)
+		if (!this.displayPng64 && this.config.host) {
+			try {
+				this.displayPng64 = await new StgtimeClient({
+					host: this.config.host,
+					port: this.config.port,
+					apiToken: this.secrets.apiToken,
+				}).requestPngBase64('/display.png', signal)
+			} catch (error) {
+				if (signal?.aborted) throw error
+				return ''
+			}
+		}
+		return this.displayPng64 ? `data:image/png;base64,${this.displayPng64}` : ''
+	}
+
+	unsubscribeDisplayImage(feedbackId: string): void {
+		this.displayFeedbackIds.delete(feedbackId)
+		if (!this.displayFeedbackIds.size) this.displayPng64 = ''
+	}
+
 	private handleError(error: unknown): void {
 		this.connected = false
 		this.setVariableValues({ connected: false })
-		this.checkAllFeedbacks()
+		this.checkFeedbacks('connected')
 		if (error instanceof StgtimeApiError && (error.status === 401 || error.status === 403)) {
 			this.updateStatus(InstanceStatus.ConnectionFailure, 'API authentication failed')
 			return
 		}
-		const message = error instanceof Error ? error.message : String(error)
+		const baseMessage = error instanceof Error ? error.message : String(error)
+		const cause =
+			error instanceof Error ? (error as Error & { cause?: { code?: string; message?: string } }).cause : undefined
+		const detail = cause?.code || cause?.message
+		const message = detail ? `${baseMessage} (${detail})` : baseMessage
+		if (message !== this.lastErrorMessage) {
+			this.lastErrorMessage = message
+			this.log('error', `STGTIME connection failed: ${message}`)
+		}
 		this.updateStatus(InstanceStatus.ConnectionFailure, message)
 	}
 
